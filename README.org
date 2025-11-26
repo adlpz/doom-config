@@ -1,0 +1,9 @@
+This is my custom Doom Emacs configuration.
+
+It's written in org mode, using the literate coding capabilities of Emacs/Doom.
+
+To use it:
+
+- Install Doom Emacs
+- Copy these files to your =~/.config/doom=.
+- Run =doom sync=

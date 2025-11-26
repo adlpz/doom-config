@@ -350,7 +350,7 @@ This customizes how the org-agenda looks.
         org-agenda-start-day "0d"
         org-agenda-skip-deadline-prewarning-if-scheduled t
         org-agenda-skip-scheduled-if-deadline-is-shown t
-        org-agenda-show-all-dates t)
+        org-agenda-show-all-dates t))
 #+end_src
 
 Add a custom command for combining the day view and the global todo list.
