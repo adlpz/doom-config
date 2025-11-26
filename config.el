@@ -29,6 +29,7 @@
 ;; refresh your font settings. If Emacs still can't find your font, it likely
 ;; wasn't installed correctly. Font issues are rarely Doom issues!
 
+(setq doom-font (font-spec :family "Jetbrains Mono" :size 13))
 ;; There are two ways to load a theme. Both assume the theme is installed and
 ;; available. You can either set `doom-theme' or manually load a theme with the
 ;; `load-theme' function. This is the default:
@@ -79,20 +80,6 @@
 (setq org-directory "~/org"
       org-journal-dir (expand-file-name "journal/" org-directory))
 
-(defun my/org--days (yyyy-mm-dd)
-  "Convert YYYY-MM-DD to day number (like time-to-days)."
-  (when yyyy-mm-dd
-    (time-to-days (apply #'encode-time
-                         (parse-time-string (concat yyyy-mm-dd " 00:00:00"))))))
-
-;; DEBUG a journal buffer
-(defun my/org-journal-debug ()
-  (interactive)
-  (message "journal-dir=%s | buf=%s | in-journal? %s"
-           (when (boundp 'org-journal-dir) (file-truename (file-name-as-directory org-journal-dir)))
-           (and buffer-file-name (file-truename buffer-file-name))
-           (if (my/org-journal-in-journal-p) "yes" "no")))
-
 ;; Bind [SPC n j c] to manual carryover
 (map! :leader
       :desc "Manual journal carryover"
@@ -135,12 +122,15 @@ Handles both ((BEG END) …) and ((BEG (END . TEXT)) …) shapes and edits botto
         org-journal-date-format "%Y-%m-%d"
         org-journal-time-format "(%H:%M)"
         org-journal-enable-agenda-integration t
-        org-journal-find-file 'find-file)
+        org-journal-find-file-fn 'find-file)
   :config
-  (setq org-journal-carryover-items "TODO=\"TODO\"|TODO=\"DOING\""
-        org-journal-handle-old-carryover #'my/org-journal-postpone-old-carryover
+  (setq org-journal-handle-old-carryover-fn #'my/org-journal-postpone-old-carryover
         org-journal-file-header ":PROPERTIES:\n:ID: %Y-%m-%d\n:END:\n#+title: %Y-%m-%d\n#+startup: show2levels\n\n* Morning\n\n* Day log\n")
-)
+  )
+
+;; Set carryover items AFTER Doom's org module config runs
+(after! org-journal
+  (setq org-journal-carryover-items "TODO=\"TODO\"|TODO=\"DOING\""))
 
 ;; Make sure agenda scans the journal
 (after! org
@@ -159,7 +149,7 @@ Handles both ((BEG END) …) and ((BEG (END . TEXT)) …) shapes and edits botto
           ("CANCELLED" . shadow)))
 
   ;; Log state changes in a drawer, time on DONE
-  (setq org-log-into-drawer t
+  (setq org-log-into-drawer nil
         org-log-done 'time
         org-log-reschedule 'note
         org-log-redeadline 'note))
@@ -182,80 +172,6 @@ Handles both ((BEG END) …) and ((BEG (END . TEXT)) …) shapes and edits botto
 ;; [SPC n j o] will open the current day note without adding a timestamp
 (map! :leader :desc "Open today's journal (no new entry)"
       "n j o" #'org-journal-open-current-journal-file)
-
-
-
-;;; Robust “stamp Day log subtree on save” — uses SCHEDULED:
-
-(defvar my/org-daylog-headings '("Day log" "Day Log" "Log del día" "Diario" "Bitácora"))
-
-(defun my/org-journal--in-journal-p ()
-  (and buffer-file-name
-       (boundp 'org-journal-dir)
-       (string-prefix-p (file-truename org-journal-dir)
-                        (file-truename buffer-file-name))))
-
-(defun my/org-journal--date-from-filename ()
-  (let ((base (and buffer-file-name (file-name-base buffer-file-name))))
-    (if (and base (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\'" base))
-        base
-      (format-time-string "%Y-%m-%d"))))
-
-(defun my/org-headline-dated-p ()
-  "Return non-nil if current headline already has any date:
-SCHEDULED, DEADLINE or an active <YYYY-MM-DD> in title."
-  (let ((sched (org-get-scheduled-time (point)))
-        (dead  (org-get-deadline-time (point))))
-    (or sched dead
-        (let* ((raw (save-excursion
-                      (org-back-to-heading t)
-                      (buffer-substring (line-beginning-position)
-                                        (line-end-position)))))
-          (string-match-p "<[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}[^>]*>" raw)))))
-
-(defun my/org-subtree-stamp-with-date (&optional day-str)
-  "SCHEDULE all TODO/DOING/POSTPONED in subtree to DAY-STR (YYYY-MM-DD) if undated.
-Falls back to today if DAY-STR nil."
-  (interactive)
-  (let* ((day  (or day-str (format-time-string "%Y-%m-%d")))
-         (time (apply #'encode-time (parse-time-string (concat day " 00:00"))))
-         (end  (save-excursion (org-end-of-subtree t t))))
-    (save-excursion
-      (org-back-to-heading t)
-      (while (< (point) end)
-        (when (org-at-heading-p)
-          (let ((state (org-get-todo-state)))
-            (when (and state (member state '("TODO" "DOING" "POSTPONED"))
-                       (not (my/org-headline-dated-p)))
-              ;; Prefer SCHEDULED: — reliable & agenda-friendly
-              (org-schedule nil time))))
-        (forward-line 1)))))
-
-(defun my/org--goto-any-heading (titles)
-  (save-excursion
-    (goto-char (point-min))
-    (catch 'done
-      (dolist (title titles)
-        (let ((pos (org-find-exact-headline-in-buffer title)))
-          (when pos (goto-char pos) (throw 'done (point)))))
-      nil)))
-
-(defun my/org-stamp-daylog-subtree-on-save ()
-  "If journaling file, schedule undated Day log tasks to the file’s date."
-  (when (my/org-journal--in-journal-p)
-    (save-excursion
-      (save-restriction
-        (widen)
-        (let ((pos (my/org--goto-any-heading my/org-daylog-headings)))
-          (when pos
-            (goto-char pos)
-            (my/org-subtree-stamp-with-date (my/org-journal--date-from-filename))))))))
-
-;; Hook: only in journal buffers
-;;(add-hook 'org-mode-hook
-  ;;(defun my/org-enable-daylog-autostamp ()
-    ;;(when (my/org-journal--in-journal-p)
-      ;;(add-hook 'before-save-hook #'my/org-stamp-daylog-subtree-on-save nil t))))
 
 ;; Claude code integration
 (use-package! claude-code-ide
