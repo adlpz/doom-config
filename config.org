@@ -218,6 +218,7 @@ Out of all of these, we enable the following, with annotated rationale
        modeline          ; snazzy, Atom-inspired modeline, plus API
        ophints           ; highlight the region an operation acts on
        (popup +defaults)   ; tame sudden yet inevitable temporary windows
+       treemacs          ; a project drawer, like neotree but cooler
        (vc-gutter +pretty) ; vcs diff in the fringe
        vi-tilde-fringe   ; fringe tildes to mark beyond EOB
        workspaces        ; tab emulation, persistence & separate workspaces
@@ -368,7 +369,7 @@ Add a custom command for combining the day view and the global todo list.
 I do heavy use of org-journal for my daily notes and tasks lists. This defines the directory for the journal entries.
 
 #+begin_src emacs-lisp
-(setq org-journal-dir (expand-file-name "journal/" org-directory))
+(setq org-journal-dir (expand-file-name "daily/" org-directory))
 #+end_src
 
 **** The carry-over function
@@ -498,4 +499,307 @@ Integration with Claude Code for AI-assisted development.
 
 (map! :leader :desc "Open Claude Code IDE menu"
       "d c c" #'claude-code-ide-menu)
+#+end_src
+
+*** Org Vault Git Status
+
+Since my org vault is git-backed and synced across machines, I need to see the git
+status at a glance: uncommitted changes, unpushed commits, and unpulled commits.
+
+This adds a modeline segment that shows:
+- =vault:✓= - clean and in sync
+- =vault:*= - uncommitted changes
+- =vault:↑3= - 3 commits to push
+- =vault:↓2= - 2 commits to pull
+- =vault:*↑3↓2= - dirty and diverged
+
+**** Core status functions
+
+#+begin_src emacs-lisp
+(defvar my/org-vault-dir (file-truename "~/org")
+  "Directory of the git-backed org vault.")
+
+(defvar my/org-vault-status nil
+  "Cached git status of the org vault: (:dirty BOOL :ahead N :behind N :fetched-at TIME).")
+
+(defvar my/org-vault-fetch-interval 300
+  "Seconds between automatic git fetches (default 5 minutes).")
+
+(defun my/org-vault-in-vault-p (&optional file)
+  "Return non-nil if FILE (or current buffer) is inside the org vault."
+  (when-let ((f (or file (buffer-file-name))))
+    (string-prefix-p my/org-vault-dir (file-truename f))))
+
+(defun my/org-vault-git-command (&rest args)
+  "Run git command with ARGS in the vault directory, return trimmed output."
+  (let ((default-directory my/org-vault-dir))
+    (string-trim
+     (shell-command-to-string
+      (mapconcat #'shell-quote-argument (cons "git" args) " ")))))
+
+(defun my/org-vault-update-status ()
+  "Update the cached git status of the org vault."
+  (when (file-directory-p (expand-file-name ".git" my/org-vault-dir))
+    (let* ((dirty (not (string-empty-p (my/org-vault-git-command "status" "--porcelain"))))
+           (upstream (my/org-vault-git-command "rev-parse" "--abbrev-ref" "@{upstream}"))
+           (ahead 0)
+           (behind 0))
+      ;; Only check ahead/behind if we have an upstream
+      (unless (string-match-p "fatal:" upstream)
+        (let ((counts (my/org-vault-git-command "rev-list" "--left-right" "--count" "HEAD...@{upstream}")))
+          (when (string-match "^\\([0-9]+\\)\t\\([0-9]+\\)$" counts)
+            (setq ahead (string-to-number (match-string 1 counts))
+                  behind (string-to-number (match-string 2 counts))))))
+      (setq my/org-vault-status
+            (list :dirty dirty :ahead ahead :behind behind :fetched-at (current-time))))))
+#+end_src
+
+**** Async fetch function
+
+#+begin_src emacs-lisp
+(defvar my/org-vault-fetch-process nil
+  "Current async fetch process, if any.")
+
+(defun my/org-vault-fetch-async ()
+  "Fetch from remote asynchronously, then update status."
+  (when (and (file-directory-p (expand-file-name ".git" my/org-vault-dir))
+             (not (and my/org-vault-fetch-process
+                       (process-live-p my/org-vault-fetch-process))))
+    (setq my/org-vault-fetch-process
+          (let ((default-directory my/org-vault-dir))
+            (start-process "org-vault-fetch" nil "git" "fetch" "--quiet")))
+    (set-process-sentinel
+     my/org-vault-fetch-process
+     (lambda (proc _event)
+       (when (eq (process-status proc) 'exit)
+         (my/org-vault-update-status)
+         (force-mode-line-update t))))))
+#+end_src
+
+**** Modeline segment
+
+#+begin_src emacs-lisp
+(defun my/org-vault-modeline-string ()
+  "Return a string representing the org vault git status for the modeline."
+  (if (null my/org-vault-status)
+      ""
+    (let* ((dirty (plist-get my/org-vault-status :dirty))
+           (ahead (plist-get my/org-vault-status :ahead))
+           (behind (plist-get my/org-vault-status :behind))
+           (parts nil))
+      (when dirty (push "*" parts))
+      (when (> ahead 0) (push (format "↑%d" ahead) parts))
+      (when (> behind 0) (push (format "↓%d" behind) parts))
+      (if parts
+          (propertize (concat "vault:" (string-join (nreverse parts) ""))
+                      'face 'warning)
+        (propertize "vault:✓" 'face 'success)))))
+
+(after! doom-modeline
+  ;; Define a custom segment for the vault status
+  (doom-modeline-def-segment org-vault
+    "Display org vault git sync status."
+    (when (my/org-vault-in-vault-p)
+      (concat " " (my/org-vault-modeline-string))))
+
+  ;; Add segment to the main modeline - insert after vcs segment
+  (doom-modeline-def-modeline 'main
+    '(eldoc bar workspace-name window-number modals matches follow buffer-info remote-host buffer-position word-count parrot selection-info)
+    '(compilation objed-state misc-info persp-name battery grip irc mu4e gnus github debug repl lsp minor-modes input-method indent-info buffer-encoding major-mode org-vault vcs check time)))
+#+end_src
+
+**** Timer and hooks
+
+#+begin_src emacs-lisp
+(defvar my/org-vault-timer nil
+  "Timer for periodic git fetch.")
+
+(defun my/org-vault-setup ()
+  "Initialize org vault status tracking."
+  ;; Initial status update
+  (my/org-vault-update-status)
+  ;; Initial fetch
+  (my/org-vault-fetch-async)
+  ;; Set up periodic fetch timer
+  (when my/org-vault-timer (cancel-timer my/org-vault-timer))
+  (setq my/org-vault-timer
+        (run-with-timer my/org-vault-fetch-interval
+                        my/org-vault-fetch-interval
+                        #'my/org-vault-fetch-async)))
+
+;; Fetch on opening vault files
+(defun my/org-vault-maybe-fetch ()
+  "Fetch and update status if current buffer is in the vault."
+  (when (my/org-vault-in-vault-p)
+    (my/org-vault-fetch-async)))
+
+(add-hook 'find-file-hook #'my/org-vault-maybe-fetch)
+
+;; Also update status after magit operations
+(after! magit
+  (add-hook 'magit-post-refresh-hook #'my/org-vault-update-status))
+
+;; Start tracking when Emacs is ready
+(add-hook 'doom-first-file-hook #'my/org-vault-setup)
+#+end_src
+
+**** Vault keybindings
+
+#+begin_src emacs-lisp
+(defun my/org-vault-pull ()
+  "Pull with rebase in the org vault."
+  (interactive)
+  (let ((default-directory my/org-vault-dir))
+    (message "Pulling org vault...")
+    (set-process-sentinel
+     (start-process "org-vault-pull" "*org-vault-pull*" "git" "pull" "--rebase")
+     (lambda (proc _event)
+       (if (= (process-exit-status proc) 0)
+           (progn
+             (my/org-vault-update-status)
+             (force-mode-line-update t)
+             (message "Org vault pulled successfully"))
+         (message "Org vault pull failed! Check *org-vault-pull* buffer"))))))
+
+(defun my/org-vault-commit ()
+  "Stage all changes in the org vault, then open magit commit buffer."
+  (interactive)
+  (let ((default-directory my/org-vault-dir))
+    ;; Stage all changes (including untracked files)
+    (magit-stage-modified t)  ; stage all modified
+    (magit-run-git "add" "-A") ; add untracked files too
+    (magit-commit-create)))
+
+(defun my/org-vault-push ()
+  "Push the org vault to remote."
+  (interactive)
+  (let ((default-directory my/org-vault-dir))
+    (message "Pushing org vault...")
+    (set-process-sentinel
+     (start-process "org-vault-push" "*org-vault-push*" "git" "push")
+     (lambda (proc _event)
+       (if (= (process-exit-status proc) 0)
+           (progn
+             (my/org-vault-update-status)
+             (force-mode-line-update t)
+             (message "Org vault pushed successfully"))
+         (message "Org vault push failed! Check *org-vault-push* buffer"))))))
+
+(defun my/org-vault-status ()
+  "Open magit-status for the org vault."
+  (interactive)
+  (magit-status my/org-vault-dir))
+
+(map! :leader
+      (:prefix ("v" . "vault")
+       :desc "Magit status"     "v" #'my/org-vault-status
+       :desc "Refresh"          "r" (cmd! (my/org-vault-fetch-async)
+                                          (message "Fetching org vault status..."))
+       :desc "Pull (rebase)"    "p" #'my/org-vault-pull
+       :desc "Commit"           "c" #'my/org-vault-commit
+       :desc "Push"             "P" #'my/org-vault-push
+       :desc "Toggle sidebar"   "t" #'my/org-vault-treemacs
+       :desc "Toggle daily filter" "f" #'my/org-vault-toggle-daily-filter))
+#+end_src
+
+*** Treemacs Sidebar for Org Vault
+
+For a visual Obsidian-like experience, we use Treemacs as a file tree sidebar
+that auto-opens when editing files in the org vault.
+
+#+begin_src emacs-lisp
+(after! treemacs
+  ;; Treemacs visual settings
+  (setq treemacs-width 30
+        treemacs-position 'left
+        treemacs-follow-mode t       ; auto-select current file
+        treemacs-filewatch-mode t    ; auto-refresh on file changes
+        treemacs-git-mode 'deferred  ; show git status
+        treemacs-sorting 'mod-time-desc) ; newest files first
+
+  ;; Hide some clutter
+  (setq treemacs-show-hidden-files t
+        treemacs-hide-dot-git-directory t))
+
+;; Daily folder filter - show only recent N files
+(defvar my/org-vault-daily-limit 30
+  "Maximum number of recent daily files to show in treemacs.")
+
+(defvar my/org-vault-daily-filter-enabled t
+  "Whether the daily folder filter is active.")
+
+(defun my/org-vault-daily-filter (file _)
+  "Filter predicate for daily folder - hide old files when filter is enabled.
+Returns t to HIDE the file, nil to show it."
+  (when my/org-vault-daily-filter-enabled
+    (let ((daily-dir (expand-file-name "daily" my/org-vault-dir)))
+      (when (and (string-prefix-p daily-dir file)
+                 (not (file-directory-p file))
+                 (string-match-p "\\.org$" file))
+        ;; Check if this file is beyond our limit
+        (let* ((all-files (directory-files daily-dir t "\\.org$" nil))
+               ;; Sort by modification time, newest first
+               (sorted (sort all-files
+                             (lambda (a b)
+                               (time-less-p (file-attribute-modification-time (file-attributes b))
+                                            (file-attribute-modification-time (file-attributes a))))))
+               (recent (seq-take sorted my/org-vault-daily-limit)))
+          ;; Return t (hide) if file is NOT in recent list
+          (not (member file recent)))))))
+
+(after! treemacs
+  (add-to-list 'treemacs-pre-file-insert-predicates #'my/org-vault-daily-filter))
+
+(defun my/org-vault-toggle-daily-filter ()
+  "Toggle the daily folder file limit filter."
+  (interactive)
+  (setq my/org-vault-daily-filter-enabled (not my/org-vault-daily-filter-enabled))
+  (message "Daily filter %s (showing %s files)"
+           (if my/org-vault-daily-filter-enabled "enabled" "disabled")
+           (if my/org-vault-daily-filter-enabled
+               (format "last %d" my/org-vault-daily-limit)
+             "all"))
+  ;; Refresh treemacs to apply
+  (when (fboundp 'treemacs-refresh)
+    (treemacs-refresh)))
+
+(defvar my/org-vault-treemacs-opened nil
+  "Whether treemacs has been auto-opened for the vault this session.")
+
+(defun my/org-vault-treemacs-visible-p ()
+  "Return non-nil if treemacs is currently visible."
+  (and (fboundp 'treemacs-current-visibility)
+       (eq (treemacs-current-visibility) 'visible)))
+
+(defun my/org-vault-treemacs ()
+  "Toggle treemacs focused on the org vault directory."
+  (interactive)
+  (require 'treemacs)
+  (if (my/org-vault-treemacs-visible-p)
+      (treemacs)  ; toggles off
+    ;; Open at vault
+    (let ((default-directory my/org-vault-dir))
+      (treemacs-add-and-display-current-project-exclusively))))
+
+(defun my/org-vault-maybe-open-treemacs ()
+  "Auto-open treemacs when first visiting an org vault file."
+  (when (and (my/org-vault-in-vault-p)
+             (not my/org-vault-treemacs-opened)
+             (not (my/org-vault-treemacs-visible-p)))
+    (setq my/org-vault-treemacs-opened t)
+    (run-with-idle-timer
+     0.5 nil
+     (lambda ()
+       (when (my/org-vault-in-vault-p)
+         (save-selected-window
+           (let ((default-directory my/org-vault-dir))
+             (ignore-errors
+               (treemacs-add-and-display-current-project-exclusively)))))))))
+
+;; Auto-open treemacs when visiting vault files
+(add-hook 'find-file-hook #'my/org-vault-maybe-open-treemacs)
+
+;; Make org vault a recognized "project" for treemacs
+(after! projectile
+  (projectile-add-known-project my/org-vault-dir))
 #+end_src
